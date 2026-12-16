@@ -153,9 +153,70 @@ def apply_brightness_delta(base_path: Path, out_path: Path, k: int) -> None:
     out.save(out_path)
 
 
+@dataclass(frozen=True)
+class ReflectionDeltaResult:
+    ok: bool
+    reason: str
+    reflection: Optional[str] = None
+    matches: Tuple[str, ...] = ()
+    ambiguous: bool = False
+    pixels: int = 0
+    size: Optional[Tuple[int, int]] = None
+
+
+# Horizontal means left/right; vertical means top/bottom.
+_REFLECTIONS = {
+    "horizontal": Image.Transpose.FLIP_LEFT_RIGHT,
+    "vertical": Image.Transpose.FLIP_TOP_BOTTOM,
+    "both": Image.Transpose.ROTATE_180,
+}
+
+
+def detect_reflection_delta(base_path: Path, target_path: Path) -> ReflectionDeltaResult:
+    """Find exact whole-image reflections in decoded RGBA pixel space."""
+    with Image.open(base_path) as base_img, Image.open(target_path) as target_img:
+        if base_img.size != target_img.size:
+            return ReflectionDeltaResult(False, "size mismatch", size=base_img.size)
+        size = base_img.size
+        base = base_img.convert("RGBA")
+        target_bytes = target_img.convert("RGBA").tobytes()
+
+    matches = tuple(
+        name for name, operation in _REFLECTIONS.items()
+        if base.transpose(operation).tobytes() == target_bytes
+    )
+    pixels = size[0] * size[1]
+    if not matches:
+        return ReflectionDeltaResult(False, "no exact reflection", pixels=pixels, size=size)
+    return ReflectionDeltaResult(
+        True, "ok", reflection=matches[0], matches=matches,
+        ambiguous=len(matches) > 1, pixels=pixels, size=size,
+    )
+
+
+def apply_reflection_delta(base_path: Path, out_path: Path, reflection: str) -> None:
+    """Reproduce reflected RGBA pixels as lossless PNG, not original file bytes."""
+    if reflection not in _REFLECTIONS:
+        raise ValueError(f"unknown reflection: {reflection!r}")
+    if Path(out_path).suffix.lower() != ".png":
+        raise ValueError("reflection output must be a PNG file")
+    with Image.open(base_path) as base_img:
+        result = base_img.convert("RGBA").transpose(_REFLECTIONS[reflection])
+    result.save(out_path, format="PNG")
+
+
 def _main(argv: list[str]) -> int:
-    if len(argv) != 3:
+    if len(argv) == 4 and argv[1] == "detect-reflection":
+        result = detect_reflection_delta(Path(argv[2]), Path(argv[3]))
+        print(json.dumps(asdict(result), indent=2, ensure_ascii=True))
+        return 0 if result.ok else 1
+    if len(argv) == 5 and argv[1] == "apply-reflection":
+        apply_reflection_delta(Path(argv[2]), Path(argv[3]), argv[4])
+        return 0
+    if len(argv) != 3 or argv[1] in ("detect-reflection", "apply-reflection"):
         print("usage: python -m storage_core.experimental BASE.png TARGET.png", file=sys.stderr)
+        print("       python -m storage_core.experimental detect-reflection BASE TARGET", file=sys.stderr)
+        print("       python -m storage_core.experimental apply-reflection BASE OUT.png horizontal|vertical|both", file=sys.stderr)
         return 2
     base = Path(argv[1])
     target = Path(argv[2])
